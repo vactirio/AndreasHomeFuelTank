@@ -238,6 +238,10 @@
 
   .chart-wrap canvas { touch-action: pan-y; }     /* finger drag shows values, vertical swipe still scrolls */
 
+  /* mouse: drag the chart left / right to move in time */
+  .chart-wrap canvas { cursor: grab; }
+  .chart-wrap canvas.dragging { cursor: grabbing; }
+
   /* the message sits over the chart: it must never catch the mouse,   */
   /* and [hidden] must win over display:flex or it covers the chart    */
   .msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-3); font-size: 13px; text-align: center; padding: 0 20px; pointer-events: none; }
@@ -379,7 +383,7 @@
   </section>
 
 
-  <footer>Updates every minute · times in your local time zone · outdoor temperature by <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a></footer>
+  <footer>Updates every minute · drag a chart sideways (or Shift + mouse wheel) to move in time · times in your local time zone · outdoor temperature by <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a></footer>
 
 
 </main>
@@ -421,11 +425,13 @@
   //   step      - how many units ‹ / › move the window
   //   bucketMin - bucket size sent to tank_series, the bars are computed from it
   //               (tank_series buckets are UTC-aligned: 60 or less keeps them on local midnight)
+  //   pre       - extra units loaded on each side of the window, so dragging the chart
+  //               with the mouse moves it at once (the newest side stops at "now")
   const CONS_VIEW = {
-    hour:  { bars: 24, unit: "hour",  step: 2, bucketMin: 15 },
-    day:   { bars: 30, unit: "day",   step: 1, bucketMin: 60 },
-    week:  { bars: 12, unit: "week",  step: 1, bucketMin: 60 },
-    month: { bars: 12, unit: "month", step: 1, bucketMin: 60 }
+    hour:  { bars: 24, unit: "hour",  step: 2, bucketMin: 15, pre: 24 },
+    day:   { bars: 30, unit: "day",   step: 1, bucketMin: 60, pre: 30 },
+    week:  { bars: 12, unit: "week",  step: 1, bucketMin: 60, pre: 12 },
+    month: { bars: 12, unit: "month", step: 1, bucketMin: 60, pre: 6 }
   };
 
   // a rise bigger than this between two buckets is a refill, smaller ones are sensor noise
@@ -463,6 +469,11 @@
 
   let levelChart = null;
   let consChart  = null;
+
+
+  // each load gets a number; a load that finishes after a newer one started is dropped
+  // (dragging fast can start several loads, the slow one must not win)
+  const loadSeq = { level: 0, cons: 0 };
 
 
   // ==================================================================
@@ -733,6 +744,13 @@
   const HOVER_EVENTS = ["mousemove", "mouseout", "click", "touchstart", "touchmove"];
 
 
+  // while a chart is dragged it ignores the mouse, so no tooltip follows the drag
+  const panGuard = {
+    id: "panGuard",
+    beforeEvent(chart) { if (chart.$dragging) return false; }
+  };
+
+
   function setStatus(kind, text) {
     document.getElementById("status").className = "status " + kind;
     document.getElementById("statusText").textContent = text;
@@ -908,9 +926,9 @@
 
   // one point per whole calendar unit (hour / day / week / month), like the consumption bars:
   // the last level reading inside the unit, null when the unit has no readings
-  function levelPoints(pts, from, to, v) {
+  function levelPoints(pts, from, to, v, n = v.bars) {
     const units = [];
-    for (let i = 0; i < v.bars; i++) {
+    for (let i = 0; i < n; i++) {
       units.push({ start: addUnits(from, v.unit, i), end: addUnits(from, v.unit, i + 1), level: null, min: null, max: null });
     }
 
@@ -928,25 +946,34 @@
 
 
   async function loadLevel() {
-    const p = state.level.period;
-    const { from, to, v } = consWindow(p, state.level.offset);
+    const seq    = ++loadSeq.level;
+    const p      = state.level.period;
+    const offset = state.level.offset;
+    const w      = panWindow(p, offset);
+    const { v }  = w;
 
-    document.getElementById("levelLabel").textContent = consLabel(from, to, p);
-    document.getElementById("levelNext").disabled = state.level.offset === 0;
+    document.getElementById("levelLabel").textContent = consLabel(w.from, w.to, p);
+    document.getElementById("levelNext").disabled = offset === 0;
 
 
+    // the window plus w.left / w.right extra units around it, for dragging
     let rows;
     try {
-      rows = await consSeries(from, to, v.bucketMin);
+      rows = await consSeries(w.extFrom, w.extTo, v.bucketMin);
     }
     catch (e) {
+      if (seq !== loadSeq.level) return;
       showMsg("levelMsg", "Could not load: " + e.message, true);
       if (levelChart) { levelChart.destroy(); levelChart = null; }
       return;
     }
 
+    if (seq !== loadSeq.level) return;          // a newer load started meanwhile
 
-    const units = levelPoints(rows.map(r => ({ x: new Date(r.bucket_start).getTime(), y: Number(r.litres) })), from, to, v);
+
+    const all   = levelPoints(rows.map(r => ({ x: new Date(r.bucket_start).getTime(), y: Number(r.litres) })),
+                              w.extFrom, w.extTo, v, w.left + v.bars + w.right);
+    const units = all.slice(w.left, w.left + v.bars);      // the window itself: summary
     const ys    = units.filter(u => u.level != null).map(u => u.level);
 
 
@@ -971,11 +998,11 @@
 
     levelChart = new Chart(document.getElementById("levelChart"), {
       type: "line",
-      plugins: [hoverLine],
+      plugins: [hoverLine, panGuard],
       data: {
-        labels: units.map(u => consBarLabel(u, p)),
+        labels: all.map(u => consBarLabel(u, p)),
         datasets: [{
-          data: units.map(u => u.level),
+          data: all.map(u => u.level),
           borderColor: color,
           backgroundColor: color,
           fill: false,
@@ -1000,9 +1027,9 @@
           tooltip: {
             ...tooltipStyle(),
             callbacks: {
-              title: it => consBarTitle(units[it[0].dataIndex], p),
+              title: it => consBarTitle(all[it[0].dataIndex], p),
               label: it => {
-                const u = units[it.dataIndex];
+                const u = all[it.dataIndex];
                 if (u.level == null) return "No readings";
                 const lines = [`${nf0.format(u.level)} L  (${nf0.format(u.level / CAPACITY_L * 100)}%)`];
                 if (u.min !== u.max) lines.push(`min ${nf0.format(u.min)} · max ${nf0.format(u.max)} L`);
@@ -1013,6 +1040,9 @@
         },
         scales: {
           x: {
+            // only the window is shown, the extra units around it come in when dragged
+            min: w.left,
+            max: w.left + v.bars - 1,
             grid: { display: false },
             border: { color: grid },
             ticks: { color: ink, maxRotation: 0, autoSkip: true, autoSkipPadding: 10 }
@@ -1028,6 +1058,8 @@
         }
       }
     });
+
+    levelChart.$pan = { period: p, offset, left: w.left, right: w.right, bars: v.bars, shift: 0 };
   }
 
 
@@ -1060,14 +1092,27 @@
 
   // window on WHOLE calendar units: offset 0 ends where the current unit ends,
   // so the newest bar is the current hour / day / week / month so far;
-  // each ‹ moves the window back by step units
+  // offset = how many units the window is moved back (‹ moves it by step units, dragging by one)
   function consWindow(p = state.cons.period, offset = state.cons.offset) {
     const v    = CONS_VIEW[p];
     const end  = addUnits(unitStart(new Date(), v.unit), v.unit, 1);     // end of the current unit
 
-    const to   = addUnits(end, v.unit, -offset * v.step);
+    const to   = addUnits(end, v.unit, -offset);
     const from = addUnits(to, v.unit, -v.bars);
     return { from, to, v };
+  }
+
+
+  // the window plus the extra units loaded around it for dragging:
+  // left = older units before it, right = newer units after it (none past "now")
+  function panWindow(p, offset) {
+    const w     = consWindow(p, offset);
+    const left  = w.v.pre;
+    const right = Math.min(w.v.pre, offset);
+
+    return { ...w, left, right,
+             extFrom: addUnits(w.from, w.v.unit, -left),
+             extTo:   addUnits(w.to,   w.v.unit,  right) };
   }
 
 
@@ -1104,11 +1149,11 @@
   // each step between two buckets counts for the bar the later bucket falls in,
   // drops add to "consumed", rises above REFILL_MIN_L count as a refill,
   // small rises (sensor noise) cancel out against small drops
-  function consBars(pts, from, to, v) {
+  function consBars(pts, from, to, v, n = v.bars) {
     const bars = [];
 
     // bars differ in length (months, DST days), so each one gets its own start / end
-    for (let i = 0; i < v.bars; i++) {
+    for (let i = 0; i < n; i++) {
       bars.push({
         start:    addUnits(from, v.unit, i),
         end:      addUnits(from, v.unit, i + 1),
@@ -1160,11 +1205,14 @@
 
 
   async function loadCons() {
-    const { from, to, v } = consWindow();
-    const p = state.cons.period;
+    const seq    = ++loadSeq.cons;
+    const p      = state.cons.period;
+    const offset = state.cons.offset;
+    const w      = panWindow(p, offset);
+    const { from, to, v } = w;
 
-    document.getElementById("consLabel").textContent = consLabel(from, to);
-    document.getElementById("consNext").disabled = state.cons.offset === 0;
+    document.getElementById("consLabel").textContent = consLabel(from, to, p);
+    document.getElementById("consNext").disabled = offset === 0;
 
 
     let rows, before;
@@ -1172,18 +1220,22 @@
       // "before" = the last reading before the window, however old, so the first bar
       // has a starting level even after a sensor gap (otherwise that drop is lost)
       // the weather is optional: if Open-Meteo fails, the chart still shows the fuel
+      // (loaded for the window plus the extra units around it, for dragging)
       [rows, before] = await Promise.all([
-        consSeries(from, to, v.bucketMin),
-        sbGet(`${TABLE}?select=fuel_litters,created_at&created_at=lt.${encodeURIComponent(from.toISOString())}&order=created_at.desc&limit=1`),
-        ensureWeather(from, to).catch(e => console.warn("Outdoor temperature:", e)),
+        consSeries(w.extFrom, w.extTo, v.bucketMin),
+        sbGet(`${TABLE}?select=fuel_litters,created_at&created_at=lt.${encodeURIComponent(w.extFrom.toISOString())}&order=created_at.desc&limit=1`),
+        ensureWeather(w.extFrom, w.extTo).catch(e => console.warn("Outdoor temperature:", e)),
         ensurePrices().catch(e => console.warn("Heating oil price:", e))
       ]);
     }
     catch (e) {
+      if (seq !== loadSeq.cons) return;
       showMsg("consMsg", "Could not load: " + e.message, true);
       if (consChart) { consChart.destroy(); consChart = null; }
       return;
     }
+
+    if (seq !== loadSeq.cons) return;           // a newer load started meanwhile
 
 
     // one bar per calendar unit, empty units = 0
@@ -1193,9 +1245,10 @@
       pts.unshift({ x: new Date(before[0].created_at).getTime(), y: Number(before[0].fuel_litters) });
     }
 
-    const periods = consBars(pts, from, to, v);
+    const all     = consBars(pts, w.extFrom, w.extTo, v, w.left + v.bars + w.right);
+    const periods = all.slice(w.left, w.left + v.bars);      // the window itself: summary + table
 
-    periods.forEach(x => {
+    all.forEach(x => {
       x.temp  = weatherRange(x.start, x.end);
       x.price = priceRange();
     });
@@ -1210,7 +1263,7 @@
     const avg      = complete.length ? complete.reduce((s, x) => s + x.consumed, 0) / complete.length : null;
 
     const tAll    = weatherRange(from, to);
-    const hasTemp = periods.some(x => x.temp);
+    const hasTemp = all.some(x => x.temp);
 
     const fuelText = withData.length
       ? `Total <b>${nf0.format(total)} L</b>` +
@@ -1241,12 +1294,12 @@
 
     consChart = new Chart(document.getElementById("consChart"), {
       type: "bar",
-      plugins: [hoverLine],
+      plugins: [hoverLine, panGuard],
       data: {
-        labels: periods.map(x => consBarLabel(x)),
+        labels: all.map(x => consBarLabel(x, p)),
         datasets: [{
           label: "Consumed (L)",
-          data: periods.map(x => x.consumed),
+          data: all.map(x => x.consumed),
           backgroundColor: color,
           hoverBackgroundColor: color,
           borderRadius: { topLeft: 4, topRight: 4 },
@@ -1260,7 +1313,7 @@
           // outdoor temperature on its own right-hand axis, drawn over the bars
           type: "line",
           label: "Outdoor (°C)",
-          data: periods.map(x => x.temp ? x.temp.mean : null),
+          data: all.map(x => x.temp ? x.temp.mean : null),
           yAxisID: "t",
           borderColor: tcol,
           backgroundColor: tcol,
@@ -1292,9 +1345,9 @@
             ...tooltipStyle(),
             filter: it => it.datasetIndex === 0,          // one tooltip per period, built below
             callbacks: {
-              title: it => consBarTitle(periods[it[0].dataIndex]),
+              title: it => consBarTitle(all[it[0].dataIndex], p),
               label: it => {
-                const x = periods[it.dataIndex];
+                const x = all[it.dataIndex];
                 const lines = [];
                 if (!x.hasData) lines.push("No readings");
                 else {
@@ -1313,6 +1366,9 @@
         },
         scales: {
           x: {
+            // only the window is shown, the extra units around it come in when dragged
+            min: w.left,
+            max: w.left + v.bars - 1,
             grid: { display: false },
             border: { color: grid },
             ticks: { color: ink, maxRotation: 0, autoSkip: true, autoSkipPadding: 10 }
@@ -1334,6 +1390,8 @@
         }
       }
     });
+
+    consChart.$pan = { period: p, offset, left: w.left, right: w.right, bars: v.bars, shift: 0 };
   }
 
 
@@ -1358,10 +1416,140 @@
   wireSeg("consSeg",  "cons",  loadCons);
 
 
-  document.getElementById("levelPrev").onclick = () => { state.level.offset++; loadLevel(); };
-  document.getElementById("levelNext").onclick = () => { if (state.level.offset > 0) { state.level.offset--; loadLevel(); } };
-  document.getElementById("consPrev").onclick  = () => { state.cons.offset++;  loadCons(); };
-  document.getElementById("consNext").onclick  = () => { if (state.cons.offset > 0)  { state.cons.offset--;  loadCons(); } };
+  // ‹ / › move the window by step units (offset counts units)
+  function stepOf(key) { return CONS_VIEW[state[key].period].step; }
+
+  document.getElementById("levelPrev").onclick = () => { state.level.offset += stepOf("level"); loadLevel(); };
+  document.getElementById("levelNext").onclick = () => { if (state.level.offset > 0) { state.level.offset = Math.max(0, state.level.offset - stepOf("level")); loadLevel(); } };
+  document.getElementById("consPrev").onclick  = () => { state.cons.offset  += stepOf("cons");  loadCons(); };
+  document.getElementById("consNext").onclick  = () => { if (state.cons.offset > 0)  { state.cons.offset  = Math.max(0, state.cons.offset  - stepOf("cons"));  loadCons(); } };
+
+
+  // ==================================================================
+  // Drag / scroll the charts left and right with the mouse
+  // ==================================================================
+
+  // mouse drag: right = older, left = newer; sideways wheel (tilt wheel, touchpad)
+  // or Shift + wheel does the same. The chart moves at once over the units already
+  // loaded around the window (chart.$pan.shift units, + = newer); when you let go
+  // the window moves there and the data around it is reloaded.
+  // Touch is left as it was: a finger drag shows the values.
+
+  const PAN = {
+    level: { chart: () => levelChart, load: loadLevel, label: "levelLabel", next: "levelNext" },
+    cons:  { chart: () => consChart,  load: loadCons,  label: "consLabel",  next: "consNext"  }
+  };
+
+
+  // show the chart moved by shift units (kept inside the loaded units), returns the shift used
+  function panTo(key, ch, shift) {
+    const w = ch.$pan;
+    shift = Math.max(-w.left, Math.min(w.right, shift));
+    if (shift === w.shift) return shift;
+
+    w.shift = shift;
+    ch.options.scales.x.min = w.left + shift;
+    ch.options.scales.x.max = w.left + shift + w.bars - 1;
+    ch.tooltip.setActiveElements([], { x: 0, y: 0 });
+    ch.setActiveElements([]);
+    ch.update("none");
+
+    const { from, to } = consWindow(w.period, w.offset - shift);
+    document.getElementById(PAN[key].label).textContent = consLabel(from, to, w.period);
+    document.getElementById(PAN[key].next).disabled = w.offset - shift <= 0;
+    return shift;
+  }
+
+
+  // let go: the window moves to where the chart was moved, then reloads
+  function panCommit(key, ch) {
+    const w = ch.$pan;
+    if (!w.shift || ch !== PAN[key].chart() || w.period !== state[key].period) return;
+
+    state[key].offset = Math.max(0, w.offset - w.shift);
+    PAN[key].load();
+  }
+
+
+  function wirePan(key, canvasId) {
+    const cv    = document.getElementById(canvasId);
+    let   drag  = null;                                      // { x, ch, base }
+    const wheel = { ch: null, acc: 0, timer: null };
+
+    const current = () => { const ch = PAN[key].chart(); return ch && ch.$pan ? ch : null; };
+    const unitPx  = ch => ch.chartArea.width / ch.$pan.bars;
+
+
+    cv.addEventListener("pointerdown", e => {
+      if (e.pointerType !== "mouse" || e.button !== 0) return;
+      const ch = current();
+      if (!ch) return;
+
+      drag = { x: e.clientX, ch, base: ch.$pan.shift };
+      ch.$dragging = true;
+      cv.setPointerCapture(e.pointerId);
+      cv.classList.add("dragging");
+      e.preventDefault();                                    // no text selection while dragging
+    });
+
+
+    cv.addEventListener("pointermove", e => {
+      if (!drag) return;
+      const ch = current();
+      if (!ch) return;
+
+      // a reload finished during the drag: carry on from the new chart
+      if (ch !== drag.ch) {
+        drag.ch.$dragging = false;
+        drag = { x: e.clientX, ch, base: ch.$pan.shift };
+        ch.$dragging = true;
+      }
+
+      panTo(key, ch, drag.base + Math.round(-(e.clientX - drag.x) / unitPx(ch)));
+    });
+
+
+    const endDrag = () => {
+      if (!drag) return;
+      const ch = drag.ch;
+      ch.$dragging = false;
+      drag = null;
+      cv.classList.remove("dragging");
+      panCommit(key, ch);
+    };
+
+    cv.addEventListener("pointerup",     endDrag);
+    cv.addEventListener("pointercancel", endDrag);
+
+
+    cv.addEventListener("wheel", e => {
+      // sideways only: a plain up / down wheel keeps scrolling the page
+      const dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : (e.shiftKey ? e.deltaY : 0);
+      if (!dx) return;
+      const ch = current();
+      if (!ch) return;
+      e.preventDefault();
+
+      if (ch !== wheel.ch) { wheel.ch = ch; wheel.acc = 0; }
+
+      const px = e.deltaMode === 1 ? dx * 16 : e.deltaMode === 2 ? dx * ch.width : dx;   // lines / pages -> px
+      wheel.acc += px;
+
+      const n = Math.trunc(wheel.acc / unitPx(ch));
+      if (n) {
+        wheel.acc -= n * unitPx(ch);
+        panTo(key, ch, ch.$pan.shift + n);
+      }
+
+      // reload once the wheel has stopped
+      clearTimeout(wheel.timer);
+      wheel.timer = setTimeout(() => { wheel.acc = 0; panCommit(key, ch); }, 400);
+    }, { passive: false });
+  }
+
+
+  wirePan("level", "levelChart");
+  wirePan("cons",  "consChart");
 
 
   // ==================================================================
@@ -1377,9 +1565,11 @@
       setStatus("err", "Can't reach database");
     }
 
-    // only the newest periods change, so older views are not reloaded
-    if (state.level.offset === 0) loadLevel();
-    if (state.cons.offset  === 0) loadCons();
+    // only the newest periods change, so older views are not reloaded,
+    // nor a chart that is being dragged
+    const still = ch => !ch || !ch.$pan || (!ch.$pan.shift && !ch.$dragging);
+    if (state.level.offset === 0 && still(levelChart)) loadLevel();
+    if (state.cons.offset  === 0 && still(consChart))  loadCons();
   }
 
 
@@ -1392,4 +1582,4 @@
 </script>
 </body>
 </html>
-<!-- generated by Claude 2026-12-09 22:13 -->
+<!-- generated by Claude 2026-12-09 22:45 -->
