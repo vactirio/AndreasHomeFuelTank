@@ -120,6 +120,29 @@
 
 
   /* ------------------------------------------------------------------ */
+  /* Transmitter bar (local IP, signal, last seen)                       */
+  /* ------------------------------------------------------------------ */
+
+  .txbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 18px;
+    padding: 10px 16px;
+    margin-bottom: 12px;
+    font-size: 13px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .txbar .tx-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); }
+  .txbar .tx-title i { width: 9px; height: 9px; border-radius: 50%; background: var(--text-3); display: inline-block; }
+  .txbar.ok   .tx-title i { background: var(--ok); }
+  .txbar.warn .tx-title i { background: var(--warn); }
+  .txbar a { color: var(--text); font-weight: 600; }
+  .txbar .warn-text { color: var(--warn); font-weight: 600; }
+
+
+  /* ------------------------------------------------------------------ */
   /* Tiles                                                               */
   /* ------------------------------------------------------------------ */
 
@@ -291,6 +314,14 @@
   </section>
 
 
+  <!-- ======================== Transmitter bar ====================== -->
+
+  <section class="card txbar" id="txBar" aria-label="Transmitter status">
+    <span class="tx-title"><i></i>Transmitter</span>
+    <span id="txInfo">waiting for its first status report…</span>
+  </section>
+
+
   <!-- ========================= Level chart ========================= -->
 
   <section class="card chart-card">
@@ -367,6 +398,11 @@
   const SUPABASE_URL = "https://efpuysmilwwuqpngaqnz.supabase.co";
   const SUPABASE_KEY = "sb_publishable_v-4--bLc2EW8xLlfpWQ44A_amkiAa9Z";
   const TABLE        = "HomeTankLevel";
+
+  // transmitter status - see HomeTankLevel_device_status.sql
+  const TX_STATUS_TABLE = "tank_device_status";
+  const TX_DEVICE_NAME  = "tdisplay-fuel";
+  const TX_OFFLINE_MIN  = 25;          // it reports every 10 min -> 2 missed reports + margin
 
   // Tank: 2.05 m high x 1.25 m x 1.25 m
   const TANK_HEIGHT_MM  = 2050;
@@ -720,6 +756,17 @@
     state.latest = rows[0] || null;
 
 
+    // transmitter status (local IP etc.) - its own try, so a problem here
+    // never hides the fuel tiles
+    try {
+      const st = await sbGet(`${TX_STATUS_TABLE}?select=local_ip,rssi,queued,firmware,started_at,last_seen&device_name=eq.${TX_DEVICE_NAME}`);
+      state.tx = st[0] || null;
+    }
+    catch (e) {
+      console.error(e);
+    }
+
+
     // today + last 7 full days
     const today0 = startOfDay(new Date());
     const week0  = addPeriod(today0, "day", -7);
@@ -743,7 +790,61 @@
   }
 
 
+  // ==================================================================
+  // Transmitter bar
+  //   "● Transmitter  192.168.1.57 (settings) · last seen 3 min ago ·
+  //    signal good (-61 dBm) · running 2 d · firmware 2026-11-13"
+  //   The IP link opens the transmitter's own settings page - works only
+  //   from the home WiFi (192.168.x.x is not reachable from outside).
+  // ==================================================================
+
+  function signalText(rssi) {
+    if (rssi == null)  return "";
+    if (rssi >= -60)   return `signal good (${rssi} dBm)`;
+    if (rssi >= -70)   return `signal fair (${rssi} dBm)`;
+    return `signal weak (${rssi} dBm)`;
+  }
+
+
+  function renderTx() {
+    const bar  = document.getElementById("txBar");
+    const info = document.getElementById("txInfo");
+    const tx   = state.tx;
+
+    if (!tx) {
+      bar.className = "card txbar";
+      info.textContent = "waiting for its first status report…";
+      return;
+    }
+
+
+    const seen    = new Date(tx.last_seen);
+    const ageMin  = (Date.now() - seen.getTime()) / 60000;
+    const offline = ageMin > TX_OFFLINE_MIN;
+    const parts   = [];
+
+
+    // IP as a link to the transmitter's settings page (only an IPv4 address is accepted)
+    const ip = /^\d{1,3}(\.\d{1,3}){3}$/.test(tx.local_ip || "") ? tx.local_ip : null;
+    if (ip) parts.push(`<a href="http://${ip}/" target="_blank" rel="noopener">${ip}</a> (settings)`);
+
+    if (offline) parts.push(`<span class="warn-text">not seen for ${agoText(seen)}</span>`);
+    else         parts.push(`last seen ${agoText(seen)}${agoText(seen) === "now" ? "" : " ago"}`);
+
+    if (!offline && tx.rssi != null) parts.push(signalText(tx.rssi));
+    if (tx.queued > 0)               parts.push(`<span class="warn-text">${nf0.format(tx.queued)} readings waiting</span>`);
+    if (tx.started_at)               parts.push(`running ${agoText(new Date(tx.started_at))}`);
+    if (tx.firmware)                 parts.push(`firmware ${tx.firmware}`);
+
+
+    bar.className  = "card txbar " + (offline ? "warn" : "ok");
+    info.innerHTML = parts.join(" · ");
+  }
+
+
   function renderTiles() {
+    renderTx();
+
     const r = state.latest;
 
     if (!r || r.fuel_litters == null) {
@@ -1291,4 +1392,4 @@
 </script>
 </body>
 </html>
-<!-- generated by Claude 2026-11-11 16:43 -->
+<!-- generated by Claude 2026-12-09 22:13 -->
